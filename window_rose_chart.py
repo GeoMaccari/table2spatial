@@ -258,7 +258,7 @@ class RoseChartWindow(QtWidgets.QDialog):
         for lbl, angle in zip(["N", "L", "S", "O"], numpy.arange(0, 360, 90)):
             lx = 0.5 - 0.54 * numpy.cos(numpy.radians(angle + 90))
             ly = 0.5 + 0.54 * numpy.sin(numpy.radians(angle + 90))
-            ax.text(lx, ly, lbl, transform=ax.transAxes, ha="center", va="center", fontsize=10)
+            ax.text(lx, ly, lbl, transform=ax.transAxes, ha="center", va="center", fontsize=11)
 
         if show_n:
             ax.text(-0.05, -0.057, f"n = {len(azimuths)}", transform=ax.transAxes,

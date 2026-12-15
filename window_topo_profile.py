@@ -1,16 +1,20 @@
 # -*- coding: utf-8 -*-
 
+import csv
 import io
 import math
 import os
+import unicodedata
 from collections import OrderedDict
 from typing import NamedTuple
+import ezdxf
 import geopandas
 import matplotlib
 import numpy
 import rasterio
 from pyproj import CRS
 from PyQt6 import QtCore, QtGui, QtWidgets
+from matplotlib.colors import to_rgb
 from icecream import ic
 from shapely.geometry import LineString, MultiLineString
 from shapely.ops import linemerge
@@ -34,10 +38,12 @@ SCREEN_DPI_OVERRIDE = None  # logical pixels per inch of your monitor; set it if
 MAX_EXPORT_PIXELS = 150_000_000  # keeps a raster export under ~600 MB of RGBA memory
 
 SAVE_FILTER = (
-    "Formatos suportados (*.png *.jpg *.svg);;"
+    "Formatos suportados (*.png *.jpg *.svg *.dxf *.csv);;"
     "PNG (*.png);;"
     "JPG (*.jpg);;"
-    "SVG (*.svg)"
+    "SVG (*.svg);;"
+    "DXF (*.dxf);;"
+    "CSV (*.csv)"
 )
 
 
@@ -119,6 +125,139 @@ def automatic_altitude_limits(elevations) -> tuple[float, float]:
     else:
         pad = 1000
     return low - pad, high + pad
+
+
+def export_profile_csv(path: str, distances, elevations) -> None:
+    """Writes the profile as a distance/altitude table (comma-separated, UTF-8)."""
+    with open(path, "w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file, delimiter=",")
+        writer.writerow(["distancia", "altitude"])
+        for distance, elevation in zip(distances, elevations):
+            writer.writerow([round(float(distance), 3), round(float(elevation), 3)])
+
+
+# Advance widths (1/1000 em) of the printable ASCII characters (32 to 126) in Arial/Helvetica
+_ARIAL_WIDTHS = [
+    278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556,
+    556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667,
+    556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 222, 556,
+    556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722,
+    500, 500, 500, 334, 260, 334, 584,
+]
+
+
+def arial_width_pt(text: str, size_pt: float) -> float:
+    """Approximate width of a text in Arial, in typographic points (accents don't change a letter's width)."""
+    total = 0
+    for char in text:
+        if char == "\u2212":      # minus sign
+            total += 584
+        elif char == "\u2032":    # prime
+            total += 275
+        else:
+            base = unicodedata.normalize("NFD", char)[0]
+            total += _ARIAL_WIDTHS[ord(base) - 32] if 32 <= ord(base) <= 126 else 556
+    return total * size_pt / 1000
+
+
+def export_profile_dxf(path: str, distances, elevations, ax, vertical_exaggeration: float, map_scale: int,
+                       start_label: str = "", end_label: str = "", color="black", show_grid: bool = False) -> None:
+    """
+    Writes the profile as a DXF drawing that reproduces the matplotlib figure: the same axes, ticks, tick labels,
+    axis titles, grid and start/end labels.
+
+    The drawing is in meters: x is the distance along the profile and y the altitude times the vertical
+    exaggeration. Everything that has a fixed size on paper (tick lengths, text, line weights) is converted to meters
+    with the print scale, so printing the DXF at 1:`map_scale` gives the figure at its real size.
+    Layers: PERFIL (profile line), EIXOS (axes and ticks), GRADE (grid), TEXTOS (all texts),
+    NOTA (scale information, hidden by default).
+
+    Texts are plain left/baseline texts whose insertion point is computed here from the text width, instead of using
+    DXF justification codes, which many programs ignore.
+    """
+    exaggeration = vertical_exaggeration
+    pt = map_scale * 0.0254 / 72  # meters of drawing per typographic point on paper
+
+    x_lo, x_hi = ax.get_xlim()
+    y_lo, y_hi = ax.get_ylim()
+    y_min, y_max = y_lo * exaggeration, y_hi * exaggeration
+
+    # Ticks exactly as matplotlib chose them for this figure
+    def ticks(axis, low, high):
+        locations = [t for t in axis.get_majorticklocs() if low - 1e-9 <= t <= high + 1e-9]
+        return locations, axis.get_major_formatter().format_ticks(locations)
+
+    x_ticks, x_labels = ticks(ax.xaxis, x_lo, x_hi)
+    y_ticks, y_labels = ticks(ax.yaxis, y_lo, y_hi)
+
+    # Sizes taken from the figure: 8 pt tick labels and axis titles, 12 pt start/end labels, 3.5 pt ticks
+    tick_len, pad, label_pad = 3.5, 3.5, 4.0
+    small, large = 8.0, 12.0
+    cap = 0.716                  # cap height of Arial (the DXF text height) as a fraction of the font size
+    ascent, descent = 0.76, 0.236  # line ascent/descent that matplotlib uses to place text, as fractions of the size
+
+    doc = ezdxf.new("R2010")
+    doc.units = ezdxf.units.M
+    doc.header["$LWDISPLAY"] = 1  # show line weights
+    doc.styles.add("PERFIL", font="Arial.ttf")
+    for name in ("PERFIL", "EIXOS", "GRADE", "TEXTOS"):
+        doc.layers.add(name, color=7)
+    doc.layers.add("NOTA", color=7).off()  # scale information: there, but hidden by default
+    msp = doc.modelspace()
+
+    r, g, b = (round(c * 255) for c in to_rgb(color))
+    profile_color = {"color": 7} if (r, g, b) in ((0, 0, 0), (255, 255, 255)) else {"true_color": ezdxf.colors.rgb2int((r, g, b))}
+
+    # Profile (1 pt) and axes (0.7 pt): top spine hidden, as in the figure
+    msp.add_lwpolyline([(float(d), float(z) * exaggeration) for d, z in zip(distances, elevations)],
+                       dxfattribs={"layer": "PERFIL", "lineweight": 35, **profile_color})
+    msp.add_lwpolyline([(x_lo, y_max), (x_lo, y_min), (x_hi, y_min), (x_hi, y_max)],
+                       dxfattribs={"layer": "EIXOS", "lineweight": 25})
+    for x in x_ticks:
+        msp.add_line((x, y_min), (x, y_min - tick_len * pt), dxfattribs={"layer": "EIXOS", "lineweight": 25})
+    for y in y_ticks:
+        msp.add_line((x_lo, y * exaggeration), (x_lo - tick_len * pt, y * exaggeration),
+                     dxfattribs={"layer": "EIXOS", "lineweight": 25})
+    if show_grid:
+        for y in y_ticks:
+            msp.add_line((x_lo, y * exaggeration), (x_hi, y * exaggeration),
+                         dxfattribs={"layer": "GRADE", "lineweight": 5, "color": 9})  # light gray, like the faint grid
+
+    def add_text(text, size, baseline_point, align, rotation=0.0, layer="TEXTOS"):
+        """Adds a text whose baseline passes through `baseline_point`, left/center/right of it along the text."""
+        if not text:
+            return
+        height = cap * size * pt
+        shift = {"left": 0.0, "center": 0.5, "right": 1.0}[align] * arial_width_pt(text, size) * pt
+        angle = math.radians(rotation)
+        insert = (baseline_point[0] - shift * math.cos(angle), baseline_point[1] - shift * math.sin(angle))
+        msp.add_text(text, height=height, rotation=rotation,
+                     dxfattribs={"layer": layer, "style": "PERFIL", "insert": insert})
+
+    # Tick labels: x centered under each tick, y right-aligned to the left of each tick and centered on it
+    x_baseline = y_min - (tick_len + pad + ascent * small) * pt
+    for x, text in zip(x_ticks, x_labels):
+        add_text(text, small, (x, x_baseline), "center")
+    y_edge = x_lo - (tick_len + pad) * pt
+    for y, text in zip(y_ticks, y_labels):
+        add_text(text, small, (y_edge, y * exaggeration - ascent * small * pt / 2), "right")
+
+    # Axis titles: below the tick labels and to the left of them
+    widest = max((arial_width_pt(t, small) for t in y_labels), default=0.0)
+    x_title_baseline = y_min - (tick_len + pad + (ascent + descent) * small + label_pad + ascent * small) * pt
+    add_text(ax.get_xlabel(), small, ((x_lo + x_hi) / 2, x_title_baseline), "center")
+    y_title_baseline = x_lo - (tick_len + pad + widest + label_pad + descent * small) * pt
+    add_text(ax.get_ylabel(), small, (y_title_baseline, (y_min + y_max) / 2), "center", rotation=90)
+
+    # Start and end labels, 4 pt above the axes
+    label_baseline = y_max + (4 + descent * large) * pt
+    add_text(start_label, large, (x_lo, label_baseline), "center")
+    add_text(end_label, large, (x_hi, label_baseline), "center")
+
+    add_text(f"Escala horizontal 1:{map_scale} | Exagero vertical {exaggeration:g}x | Unidades: metros", small,
+             (x_lo, label_baseline), "left", layer="NOTA")
+
+    doc.saveas(path)
 
 
 def round_up_scale(value: float) -> int:
@@ -231,6 +370,7 @@ class TopoProfileWindow(QtWidgets.QDialog):
         self.current_layer = None    # selected layer (GeoPackage only)
         self.line_candidates = []    # LineCandidate for every feature of the selected layer, in combobox order
         self.fig = None
+        self.profile_data = None     # distances, elevations and drawing parameters of the last profile (for CSV/DXF)
         self.line_status = None      # validation of the selected feature: None, "ok", "alert" or "error"
 
         screen = QtGui.QGuiApplication.primaryScreen()
@@ -667,12 +807,26 @@ class TopoProfileWindow(QtWidgets.QDialog):
 
     def on_save(self) -> None:
         try:
-            path, ext = show_file_dialog("Salvar figura", SAVE_FILTER, mode="save", parent=self)
+            path, ext = show_file_dialog("Salvar perfil", SAVE_FILTER, mode="save", parent=self)
             if not path:
                 return
             if not ext:
                 ext = ".png"
                 path += ext
+
+            # Data exports use the same values that are plotted (smoothed, nodata set to zero)
+            if ext in (".csv", ".dxf"):
+                data = self.profile_data
+                if ext == ".csv":
+                    export_profile_csv(path, data["distances"], data["elevations"])
+                else:
+                    export_profile_dxf(
+                        path, data["distances"], data["elevations"], self.fig.axes[0], data["vertical_exaggeration"],
+                        data["map_scale"], data["start_label"], data["end_label"], data["color"], data["show_grid"],
+                    )
+                show_popup("Perfil salvo com sucesso!", parent=self)
+                return
+
             # Raster images can't exceed matplotlib's pixel ceiling, so very wide profiles get a lower dpi (SVG has no limit)
             dpi = 300
             if ext != ".svg":
@@ -792,6 +946,13 @@ class TopoProfileWindow(QtWidgets.QDialog):
 
         if not y_limits:
             y_limits = list(automatic_altitude_limits(elevations))
+
+        # What the CSV and DXF exports use
+        self.profile_data = {
+            "distances": distances, "elevations": elevations, "y_limits": list(y_limits),
+            "vertical_exaggeration": vertical_exaggeration, "map_scale": map_scale,
+            "start_label": start_label, "end_label": end_label, "color": color, "show_grid": show_grid,
+        }
 
         # ---- Figure geometry ------------------------------------------------
         x_range = total_length

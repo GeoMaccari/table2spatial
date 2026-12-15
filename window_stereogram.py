@@ -398,7 +398,7 @@ class StereogramWindow(QtWidgets.QDialog):
         for lbl, angle in zip(["N", "E", "S", "W"], numpy.arange(0, 360, 90)):
             lx = 0.5 - 0.54 * numpy.cos(numpy.radians(angle + 90))
             ly = 0.5 + 0.54 * numpy.sin(numpy.radians(angle + 90))
-            self.ax.text(lx, ly, lbl, transform=self.ax.transAxes, ha="center", va="center")
+            self.ax.text(lx, ly, lbl, transform=self.ax.transAxes, ha="center", va="center", fontsize=11)
 
         title = self.title_edt.text().strip()
         if title:
