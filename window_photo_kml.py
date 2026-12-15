@@ -1,9 +1,19 @@
 # -*- coding: utf-8 -*-
+"""
+window_photo_kml.py — Reads GPS metadata from photographs in a folder and
+exports a KMZ file with each geotagged photo plotted on the map.
+
+Dependencies:
+    Pillow        >= 10.0
+    pillow-heif   >= 0.13
+    simplekml     >= 1.3
+"""
 
 import io
 import os
 import tempfile
 import simplekml
+from datetime import datetime
 from pathlib import Path
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
@@ -33,6 +43,21 @@ _GPS_LON_REF = 3       # "E" or "W"
 _GPS_LON     = 4       # (degrees, minutes, seconds)
 _GPS_ALT_REF = 5       # 0 = above sea level, 1 = below  (may arrive as b'\x00'/b'\x01')
 _GPS_ALT     = 6       # metres as float or IFDRational
+
+_IFD_EXIF           = 34665   # pointer to the Exif sub-IFD, where the capture time lives
+_TAG_DATETIME_ORIG  = 36867   # DateTimeOriginal: when the photo was taken
+_TAG_DATETIME_DIGIT = 36868   # DateTimeDigitized
+_TAG_DATETIME       = 306     # DateTime: last modification (some cameras/phones only fill this one)
+
+# What the marker name can be, as (label in the dialog, key)
+NAME_OPTIONS = [
+    ("Nome do arquivo", "file"),
+    ("Data", "date"),
+    ("Hora", "time"),
+    ("Data e hora", "datetime"),
+    ("Nenhum (ocultar no mapa)", "hidden"),
+]
+NAME_FORMATS = {"date": "%d/%m/%Y", "time": "%H:%M", "datetime": "%d/%m/%Y %H:%M"}
 
 # ---------------------------------------------------------------------------
 # GPS extraction helpers
@@ -125,18 +150,49 @@ def _extract_gps(path: str) -> tuple[float, float, float | None] | None:
         return None
 
 
-def _make_thumbnail(path: str, max_px: int = 800) -> bytes:
-    """Return JPEG bytes of a resized thumbnail, with EXIF orientation applied.
+def _extract_datetime(path: str) -> datetime | None:
+    """Return when the photo was taken, from its EXIF metadata, or None if it has no (valid) date."""
+    try:
+        exif = Image.open(path).getexif()
+        sub_ifd = exif.get_ifd(_IFD_EXIF)
+        raw = sub_ifd.get(_TAG_DATETIME_ORIG) or sub_ifd.get(_TAG_DATETIME_DIGIT) or exif.get(_TAG_DATETIME)
+        return datetime.strptime(str(raw).strip(), "%Y:%m:%d %H:%M:%S") if raw else None
+    except Exception:
+        return None
 
-    Applies the EXIF Orientation tag before resizing so that portrait photos
-    shot with the camera rotated are not saved sideways.
-    """
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
-    img.thumbnail((max_px, max_px), Image.LANCZOS)
+
+def _load_oriented(path: str) -> Image.Image:
+    """Open a photo with its EXIF Orientation applied, so portrait photos shot with the camera rotated
+    are not used sideways."""
+    return ImageOps.exif_transpose(Image.open(path))
+
+
+def _make_thumbnail(img: Image.Image, max_px: int = 800) -> bytes:
+    """Return JPEG bytes of a resized copy of the (already oriented) photo, for the placemark balloon."""
+    thumb = img.copy()
+    thumb.thumbnail((max_px, max_px), Image.LANCZOS)
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=75)
+    thumb.convert("RGB").save(buf, format="JPEG", quality=75)
     return buf.getvalue()
+
+
+def _make_icon(img: Image.Image, max_px: int = 64) -> bytes:
+    """Return PNG bytes of a small copy of the photo with a thin gray line and a white border,
+    to be used as the placemark's marker on the map."""
+    icon = img.copy()
+    icon.thumbnail((max_px, max_px), Image.LANCZOS)
+    icon = ImageOps.expand(icon.convert("RGB"), border=1, fill="#888888")
+    icon = ImageOps.expand(icon, border=2, fill="white")
+    buf = io.BytesIO()
+    icon.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _write_temp(data: bytes, suffix: str) -> str:
+    """simplekml.addfile() requires a real path on disk, not bytes."""
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(data)
+        return tmp.name
 
 
 # ---------------------------------------------------------------------------
@@ -147,22 +203,33 @@ def build_kmz(
     photo_paths: list[str],
     doc_name: str = "Fotografias",
     thumbnail_px: int = 800,
-) -> tuple[simplekml.Kml, list[str], list[str], list[str]]:
+    photo_as_marker: bool = False,
+    marker_px: int = 80,
+    name_mode: str = "file",
+) -> tuple[simplekml.Kml, list[str], list[str], list[str], list[str]]:
     """Build a KMZ-ready Kml object from a list of photo paths.
 
-    Each geotagged photo becomes a placemark with an embedded thumbnail.
+    Each geotagged photo becomes a placemark with an embedded thumbnail (shown when the placemark is clicked).
+    If `photo_as_marker` is set, the marker on the map is a small version of the photo itself, `marker_px` pixels
+    on its longest side, instead of the default pin.
     Photos without GPS metadata are collected in the skipped list.
 
+    `name_mode` chooses the marker name: "file" (file name), "date", "time" or "datetime" (from the photo's EXIF
+    metadata) or "hidden" (the file name is kept, but the label isn't drawn on the map).
+
     Returns:
-        (kml, placed, skipped, tmp_files)
+        (kml, placed, skipped, tmp_files, no_date)
         placed    — basenames of photos successfully plotted.
         skipped   — basenames of photos with no GPS data.
         tmp_files — temporary thumbnail paths; delete these after savekmz().
+        no_date   — basenames of photos named by date/time that have none in their metadata
+                    (their marker is named after the file instead).
     """
     kml = simplekml.Kml(name=doc_name)
     placed:    list[str] = []
     skipped:   list[str] = []
     tmp_files: list[str] = []
+    no_date:   list[str] = []
 
     for path in photo_paths:
         name   = os.path.basename(path)
@@ -173,22 +240,41 @@ def build_kmz(
 
         lat, lon, alt = coords
 
-        pt = kml.newpoint(name=Path(path).stem)
+        label = Path(path).stem
+        if name_mode in NAME_FORMATS:
+            moment = _extract_datetime(path)
+            if moment is None:
+                no_date.append(name)
+            else:
+                label = moment.strftime(NAME_FORMATS[name_mode])
+
+        pt = kml.newpoint(name=label)
+        if name_mode == "hidden":
+            pt.style.labelstyle.scale = 0  # not drawn on the map, but the name still shows in the places list
         pt.coords      = [(lon, lat, alt if alt is not None else 0)]
         pt.altitudemode = "clampToGround"
 
-        thumb_bytes = _make_thumbnail(path, max_px=thumbnail_px)
-        # simplekml.addfile() requires a real path on disk, not bytes
-        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
-            tmp.write(thumb_bytes)
-            tmp_path = tmp.name
-        tmp_files.append(tmp_path)
-        kml_href = kml.addfile(tmp_path)
+        img = _load_oriented(path)  # decoded once for both pictures below
+
+        # Picture shown in the balloon when the placemark is clicked
+        thumb_path = _write_temp(_make_thumbnail(img, max_px=thumbnail_px), ".jpg")
+        tmp_files.append(thumb_path)
+        kml_href = kml.addfile(thumb_path)
         pt.description = f'<![CDATA[<img src="{kml_href}" width="400"/><br/>{name}]]>'
+
+        # The marker on the map: the photo itself, in small size, instead of the default pin
+        if photo_as_marker:
+            icon_path = _write_temp(_make_icon(img, max_px=marker_px), ".png")
+            tmp_files.append(icon_path)
+            pt.style.iconstyle.icon.href = kml.addfile(icon_path)
+            pt.style.iconstyle.scale = 1.0
+            pt.style.iconstyle.hotspot = simplekml.HotSpot(
+                x=0.5, y=0.5, xunits=simplekml.Units.fraction, yunits=simplekml.Units.fraction
+            )  # the photo is centered on the point
 
         placed.append(name)
 
-    return kml, placed, skipped, tmp_files
+    return kml, placed, skipped, tmp_files, no_date
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +350,23 @@ class PhotoKmlWindow(QtWidgets.QDialog):
         self.thumb_spn.setSuffix(" px")
         out_form.addRow("Tamanho das miniaturas:", self.thumb_spn)
 
+        self.name_cbx = QtWidgets.QComboBox()
+        for text, key in NAME_OPTIONS:
+            self.name_cbx.addItem(text, key)
+        out_form.addRow("Nome dos marcadores:", self.name_cbx)
+
+        self.photo_marker_chk = QtWidgets.QCheckBox("Usar a foto como marcador")
+        self.photo_marker_chk.setChecked(True)
+        out_form.addRow(self.photo_marker_chk)
+
+        self.marker_spn = QtWidgets.QSpinBox()
+        self.marker_spn.setRange(32, 256)
+        self.marker_spn.setSingleStep(16)
+        self.marker_spn.setValue(80)
+        self.marker_spn.setSuffix(" px")
+        out_form.addRow("Tamanho do marcador:", self.marker_spn)
+        self.photo_marker_chk.toggled.connect(self.marker_spn.setEnabled)
+
         cfg.addWidget(out_grp)
 
         # --- Run button ---
@@ -300,6 +403,12 @@ class PhotoKmlWindow(QtWidgets.QDialog):
         self.skip_list = QtWidgets.QListWidget()
         skip_layout.addWidget(self.skip_list)
         res.addWidget(self.skip_grp, stretch=1)
+
+        self.no_date_grp  = QtWidgets.QGroupBox("Fotos sem data/hora nos metadados (marcador com o nome do arquivo)")
+        no_date_layout    = QtWidgets.QVBoxLayout(self.no_date_grp)
+        self.no_date_list = QtWidgets.QListWidget()
+        no_date_layout.addWidget(self.no_date_list)
+        res.addWidget(self.no_date_grp, stretch=1)
 
         self.back_btn.clicked.connect(self.on_back)
 
@@ -377,10 +486,13 @@ class PhotoKmlWindow(QtWidgets.QDialog):
                 path += ".kmz"
 
             wait_cursor(True)
-            kml, placed, skipped, tmp_files = build_kmz(
+            kml, placed, skipped, tmp_files, no_date = build_kmz(
                 photo_paths=photos,
                 doc_name=self.doc_name_edit.text() or "Fotografias",
                 thumbnail_px=self.thumb_spn.value(),
+                photo_as_marker=self.photo_marker_chk.isChecked(),
+                marker_px=self.marker_spn.value(),
+                name_mode=self.name_cbx.currentData(),
             )
 
             if not placed:
@@ -411,6 +523,9 @@ class PhotoKmlWindow(QtWidgets.QDialog):
             self.skip_list.clear()
             self.skip_list.addItems(skipped)
             self.skip_grp.setVisible(bool(skipped))
+            self.no_date_list.clear()
+            self.no_date_list.addItems(no_date)
+            self.no_date_grp.setVisible(bool(no_date))
 
             self._show_page(self._result_page)
 
