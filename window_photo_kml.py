@@ -201,7 +201,7 @@ def _write_temp(data: bytes, suffix: str) -> str:
 
 def build_kmz(
     photo_paths: list[str],
-    doc_name: str = "Fotografias",
+    doc_name: str = "fotografias",
     thumbnail_px: int = 800,
     photo_as_marker: bool = False,
     marker_px: int = 80,
@@ -260,14 +260,14 @@ def build_kmz(
         thumb_path = _write_temp(_make_thumbnail(img, max_px=thumbnail_px), ".jpg")
         tmp_files.append(thumb_path)
         kml_href = kml.addfile(thumb_path)
-        pt.description = f'<![CDATA[<img src="{kml_href}" width="400"/><br/>{name}]]>'
+        pt.description = f'<![CDATA[<img src="{kml_href}" width="{thumbnail_px}"/><br/>{name}]]>'
 
         # The marker on the map: the photo itself, in small size, instead of the default pin
         if photo_as_marker:
             icon_path = _write_temp(_make_icon(img, max_px=marker_px), ".png")
             tmp_files.append(icon_path)
             pt.style.iconstyle.icon.href = kml.addfile(icon_path)
-            pt.style.iconstyle.scale = 1.0
+            pt.style.iconstyle.scale = marker_px / 38.55 #  I adjusted this scaling manually until it gave me more or less accurate size
             pt.style.iconstyle.hotspot = simplekml.HotSpot(
                 x=0.5, y=0.5, xunits=simplekml.Units.fraction, yunits=simplekml.Units.fraction
             )  # the photo is centered on the point
@@ -348,7 +348,7 @@ class PhotoKmlWindow(QtWidgets.QDialog):
         self.thumb_spn.setSingleStep(100)
         self.thumb_spn.setValue(800)
         self.thumb_spn.setSuffix(" px")
-        out_form.addRow("Tamanho das miniaturas:", self.thumb_spn)
+        out_form.addRow("Tamanho das fotos:", self.thumb_spn)
 
         self.name_cbx = QtWidgets.QComboBox()
         for text, key in NAME_OPTIONS:
@@ -360,9 +360,9 @@ class PhotoKmlWindow(QtWidgets.QDialog):
         out_form.addRow(self.photo_marker_chk)
 
         self.marker_spn = QtWidgets.QSpinBox()
-        self.marker_spn.setRange(32, 256)
+        self.marker_spn.setRange(32, 250)
         self.marker_spn.setSingleStep(16)
-        self.marker_spn.setValue(80)
+        self.marker_spn.setValue(50)
         self.marker_spn.setSuffix(" px")
         out_form.addRow("Tamanho do marcador:", self.marker_spn)
         self.photo_marker_chk.toggled.connect(self.marker_spn.setEnabled)
